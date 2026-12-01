@@ -115,28 +115,6 @@ jobs:
         continue-on-error: false
 
       # ── Test Report ───────────────────────────
-      - name: Publish test results
-        uses: dorny/test-reporter@v1
-        if: always()
-        with:
-          name: xUnit Tests (${{ matrix.os }})
-          path: TestResults/*.trx
-          reporter: dotnet-trx
-          fail-on-error: false   # don't re-fail if tests already failed above
-
-      # ── Coverage Report ───────────────────────
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v4
-        if: matrix.os == 'ubuntu-latest'
-        with:
-          files: TestResults/**/coverage.cobertura.xml
-          flags: unittests
-          name: stocktrader-coverage
-          fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
-
-      # ── Upload Test Artifacts ─────────────────
       - name: Upload test results artifact
         uses: actions/upload-artifact@v4
         if: always()
