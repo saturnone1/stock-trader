@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_VERSION: '10.0.x'
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+
+jobs:
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout complete history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan repository for secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ──────────────────────────────────────────────
+  # Job 1: Build & Test
+  # ──────────────────────────────────────────────
+  build-and-test:
+    name: Build and Test (.NET ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+          dotnet-quality: 'preview'   # .NET 10 is currently in preview
+
+      - name: Setup Node.js for contract verification
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop-app/package-lock.json
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.nuget/packages
+            ${{ runner.temp }}/nuget
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj', '**/packages.lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      # ── Restore ──────────────────────────────
+      - name: Restore dependencies (solution)
+        run: dotnet restore trader.sln
+
+      # ── Build ────────────────────────────────
+      - name: Build (Release)
+        run: >
+          dotnet build StockTrader.csproj
+          --configuration Release
+          --no-restore
+          -warnaserror
+          /p:TreatWarningsAsErrors=false
+
+      - name: Build test project (Release)
+        run: >
+          dotnet build tests/StockTrader.Tests/StockTrader.Tests.csproj
+          --configuration Release
+          --no-restore
+
+      - name: Verify desktop tests, build, and generated API contracts
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: desktop-app
+        run: |
+          npm ci
+          npm test
+          npm run build
+          npm run api:check
+          git diff --exit-code -- openapi/stocktrader_desktop.json src/api/generated.ts
+
+      - name: Build desktop production image
+        if: matrix.os == 'ubuntu-latest'
+        run: docker build --file Dockerfile.desktop --tag stock-trader-desktop-ci .
+
+      # ── Test ─────────────────────────────────
+      - name: Run tests with coverage
+        run: >
+          dotnet test tests/StockTrader.Tests/StockTrader.Tests.csproj
+          --configuration Release
+          --no-build
+          --logger "trx;LogFileName=test-results.trx"
+          --logger "console;verbosity=normal"
+          --results-directory TestResults
+          --collect:"XPlat Code Coverage"
+          --settings tests/coverlet.runsettings
+        continue-on-error: false
+
+      # ── Test Report ───────────────────────────
+      - name: Upload test results artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-${{ matrix.os }}
+          path: |
+            TestResults/
+          retention-days: 7
+
+  # ──────────────────────────────────────────────
+  # Job 2: Build Artifact (ubuntu only, Release)
+  # ──────────────────────────────────────────────
+
+  ci-gate:
+    name: CI Gate
+    if: ${{ always() }}
+    needs: [secret-scan, build-and-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all CI jobs to pass
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}
+        run: exit 1
